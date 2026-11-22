@@ -12475,6 +12475,8 @@ class TurnoCajaRetiroView(LoginRequiredMixin, View):
     template_name = "turno_caja_retiro.html"
 
     def get(self, request: HttpRequest, turno_id: int):
+        from .services.close_payments import payload as payment_details_payload
+
         turno = get_object_or_404(
             TurnoCaja.objects.select_related("puntopago", "cajero"),
             pk=turno_id,
@@ -12516,6 +12518,8 @@ class TurnoCajaRetiroView(LoginRequiredMixin, View):
                 "vendido": float(contado),
             })
 
+        print_profile = get_print_profile(turno.puntopago_id, fresh=True)
+        payment_details = payment_details_payload(turno)
         retiro_data = {
             "ptm": resumen_ptm_json(turno),
             "bolsa_ptm": ptm_cash_pool.payload(turno),
@@ -12528,7 +12532,13 @@ class TurnoCajaRetiroView(LoginRequiredMixin, View):
             "fin": _iso_dt(turno.fin),
             "base_apertura": float(turno.saldo_apertura_efectivo or 0),
             "efectivo_real": float(turno.efectivo_real or 0),
-            "facturas_pagadas": float(facturas_pagadas),
+            "facturas_pagadas": str(facturas_pagadas),
+            "pagos_cierre": {
+                "disponible": payment_details["disponible"],
+                "pagos": payment_details["pagos"],
+            },
+            "print_width_chars": print_profile.width_chars,
+            "print_auto_cut": print_profile.corte_automatico,
             "ventas_total": float(turno.ventas_total or 0),
             "ventas_total_vendido": float(turno.ventas_total or 0),
             "ventas_efectivo": float(turno.ventas_efectivo or 0),

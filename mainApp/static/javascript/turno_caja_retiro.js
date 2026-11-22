@@ -6,6 +6,10 @@
 
   const POS_AGENT_URL = (window.POS_AGENT_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
   const POS_AGENT_TOKEN = (window.POS_AGENT_TOKEN || "").trim();
+  const PRINT_WIDTH = DATA.print_width_chars === 32 ? 32 : 48;
+  const PRINT_FEED_LINES = PRINT_WIDTH === 32 ? 4 : 13;
+  const PRINT_AUTO_CUT = DATA.print_auto_cut !== false;
+  const ESCPOS_FULL_CUT_COMMAND = "\x1d\x56\x41\x00";
 
   const UNIT = 50;
   const DENOMS = [
@@ -58,6 +62,14 @@
     return `$${Math.round(n).toLocaleString("es-CO")}`;
   }
 
+  function paymentMoney(value) {
+    const n = num(value);
+    return `$${n.toLocaleString("es-CO", {
+      minimumFractionDigits: Number.isInteger(n) ? 0 : 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+
   function num(v) {
     const n = Number(String(v ?? "").replace(",", ".").trim());
     return Number.isFinite(n) ? n : 0;
@@ -99,15 +111,37 @@
     });
   }
 
-  function line(text = "", width = 48) {
-    return String(text || "").slice(0, width);
+  function printableText(text) {
+    // Los conceptos se imprimen en modo RAW: solo el código de impresión agrega comandos.
+    return String(text ?? "").replace(/[\p{Cc}\p{Cf}]/gu, " ");
   }
 
-  function lr(left, right, width = 48) {
-    left = String(left || "");
-    right = String(right || "");
-    const spaces = Math.max(1, width - left.length - right.length);
-    return left + " ".repeat(spaces) + right;
+  function wrapLines(text) {
+    let remaining = Array.from(printableText(text).trimEnd());
+    const lines = [];
+    while (remaining.length > PRINT_WIDTH) {
+      const space = remaining.lastIndexOf(" ", PRINT_WIDTH);
+      const end = space > 0 ? space : PRINT_WIDTH;
+      lines.push(remaining.slice(0, end).join(""));
+      remaining = remaining.slice(end);
+      while (remaining[0] === " ") remaining.shift();
+    }
+    lines.push(remaining.join(""));
+    return lines;
+  }
+
+  function line(text) {
+    return wrapLines(text).join("\n");
+  }
+
+  function lr(left, right) {
+    const lines = wrapLines(left);
+    const last = lines.pop();
+    right = printableText(right);
+    const spaces = PRINT_WIDTH - Array.from(last).length - Array.from(right).length;
+    if (spaces > 0) lines.push(last + " ".repeat(spaces) + right);
+    else lines.push(last, right.padStart(PRINT_WIDTH));
+    return lines.join("\n");
   }
 
   function plural(unit, count) {
@@ -323,6 +357,24 @@
       .map((m) => lr(`  ${m.label}:`, plainMoney(m.vendido || 0)));
   }
 
+  function declaredPaymentLines() {
+    const total = num(DATA.facturas_pagadas);
+    const details = DATA.pagos_cierre;
+    const payments = details?.disponible && Array.isArray(details.pagos) ? details.pagos : [];
+    const lines = [lr("Facturas pagadas:", paymentMoney(total))];
+    if (payments.length) {
+      lines.push(line("Pagos declarados por el cajero:"));
+      payments.forEach(({ nombre, monto }, index) => {
+        lines.push(lr(`${index + 1}. ${nombre}:`, paymentMoney(monto)));
+      });
+    } else if (total > 0) {
+      lines.push(line("Detalle de pagos no disponible."));
+    } else {
+      lines.push(line("No se declararon pagos."));
+    }
+    return lines;
+  }
+
   function retiroLines(plan) {
     const lines = [];
     const removeCounts = plan.removeCounts || plan.counts || {};
@@ -352,19 +404,20 @@
   function buildTicket(plan) {
     plan = plan || currentPlan;
     const out = [];
+    const divider = "-".repeat(PRINT_WIDTH);
     out.push(line("MERK888"));
     out.push(line("CIERRE DE TURNO"));
-    out.push("-".repeat(48));
+    out.push(divider);
     out.push(lr("Turno:", `#${DATA.turno_id || ""}`));
     out.push(line(`Punto: ${DATA.puntopago || ""}`));
     out.push(line(`Cajero: ${DATA.cajero || ""}`));
     out.push(line(`Inicio: ${DATA.inicio || ""}`));
     out.push(line(`Fin: ${DATA.fin || ""}`));
-    out.push("-".repeat(48));
+    out.push(divider);
     out.push(lr(Number(DATA.ptm?.neto_caja) ? "Neto reconocido (con PTM):" : "Ventas totales:", plainMoney(DATA.ventas_total_vendido || DATA.ventas_total || 0)));
     out.push(line(Number(DATA.ptm?.neto_caja) ? "Reconocido por medio:" : "Vendido por medio:"));
     out.push(...medioLines());
-    out.push(lr("Facturas pagadas:", plainMoney(DATA.facturas_pagadas || 0)));
+    out.push(...declaredPaymentLines());
     if (DATA.ptm?.cantidad) {
       out.push(lr("PTM transacciones:", String(DATA.ptm.cantidad)));
       out.push(lr("PTM declaradas:", String(DATA.ptm.declarado ?? "-")));
@@ -383,7 +436,7 @@
       out.push(line("No incluida en deuda normal de caja."));
     }
     out.push(lr("Efectivo fisico:", plainMoney(DATA.efectivo_real || 0)));
-    out.push("-".repeat(48));
+    out.push(divider);
     if (!hasDenominationDetail || !plan) {
       out.push(lr("Base de apertura:", plainMoney(DATA.base_apertura || 0)));
       out.push(line("Detalle de denominaciones no disponible."));
@@ -395,12 +448,12 @@
     out.push(lr("Total contado:", plainMoney(plan.total || 0)));
     out.push(lr("Retiro:", plainMoney(plan.amount || 0)));
     out.push(lr("Queda caja:", plainMoney(plan.remaining || 0)));
-    out.push("-".repeat(48));
+    out.push(divider);
     out.push(line("Denominaciones a sacar:"));
     out.push(...retiroLines(plan));
     const paquetes = lockedLines(plan);
     if (paquetes.length) {
-      out.push("-".repeat(48));
+      out.push(divider);
       out.push(line("Paquetes que quedan en caja:"));
       out.push(...paquetes);
     }
@@ -430,14 +483,21 @@
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 8000);
     try {
+      const feed = "\n".repeat(PRINT_FEED_LINES);
+      // Mismo contrato RAW de Generar venta; el agente no debe agregar otro corte.
+      const body = JSON.stringify({
+        text: text.trimEnd() + feed + (PRINT_AUTO_CUT ? ESCPOS_FULL_CUT_COMMAND : ""),
+        cut: PRINT_AUTO_CUT,
+        cut_command_embedded: PRINT_AUTO_CUT,
+      });
       const response = await fetch(`${POS_AGENT_URL}/print`, {
         method: "POST",
-        keepalive: true,
+        keepalive: new TextEncoder().encode(body).length <= 64 * 1024,
         headers: {
           "Content-Type": "application/json",
           "X-Pos-Agent-Token": POS_AGENT_TOKEN,
         },
-        body: JSON.stringify({ text }),
+        body,
         signal: ctrl.signal,
       });
       const result = await response.json().catch(() => null);
@@ -476,8 +536,7 @@
           return;
         }
         recalc();
-        const text = buildTicket(currentPlan) + "\n\n\n\n";
-        if (ticketPreview) ticketPreview.textContent = text;
+        const text = buildTicket(currentPlan);
         showPrintStatus("pending", "Enviando la tirilla a la impresora…", "Enviando…");
         try {
           await sendTicket(text);

@@ -10,7 +10,7 @@ from django.test import RequestFactory, SimpleTestCase, TestCase, TransactionTes
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import ConfiguracionFuncionalidad, DesglosePagosCierre, Egreso, TurnoCaja, TurnoCajaMedio, Usuario, Rol, Sucursal
+from .models import ConfiguracionFuncionalidad, ConfiguracionImpresion, DesglosePagosCierre, Egreso, TurnoCaja, TurnoCajaMedio, Usuario, Rol, Sucursal
 from .services.close_payments import validate
 from .services.feature_flags import TURN_REQUIRED_FEATURE, clear_feature_cache
 from .test_pos_request_receipts import ReceiptFixture
@@ -78,6 +78,37 @@ class ClosePaymentPersistenceTests(ReceiptFixture, TestCase):
                 self.assertEqual(data.status_code, 200, data.content)
                 self.assertEqual(data.json()["pagos_cierre"]["pagos"], record.pagos)
                 self.assertEqual(Decimal(str(data.json()["turno"]["facturas_pagadas"])), record.total)
+
+    def test_receipt_includes_saved_declarations_and_the_cash_register_print_profile(self):
+        ConfiguracionImpresion.objects.create(
+            punto_pago=self.point, sistema_operativo="windows", tamano_factura="pequena",
+            corte_automatico=False,
+        )
+        closed = self.close()
+        self.assertEqual(closed.status_code, 200, closed.content)
+        response = self.client.get(closed.json()["retiro_url"])
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.context["retiro_data"]
+        self.assertEqual(data["pagos_cierre"], {"disponible": True, "pagos": [
+            {"nombre": "PROVEEDOR", "monto": "100.25"},
+            {"nombre": "COMPAÑERO", "monto": "50.25"},
+        ]})
+        self.assertEqual(data["facturas_pagadas"], "150.50")
+        self.assertEqual(data["print_width_chars"], 32)
+        self.assertIs(data["print_auto_cut"], False)
+        self.assertFalse(Egreso.objects.exists())
+
+    def test_legacy_receipt_keeps_the_total_without_inventing_payments(self):
+        self.turn.estado = "CERRADO"
+        self.turn.fin = timezone.now()
+        self.turn.save(update_fields=["estado", "fin"])
+        TurnoCajaMedio.objects.create(turno=self.turn, metodo="facturas_pagadas", contado=25)
+        response = self.client.get(reverse("turno_caja_retiro", args=[self.turn.pk]))
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.context["retiro_data"]
+        self.assertEqual(data["facturas_pagadas"], "25.00")
+        self.assertEqual(data["pagos_cierre"], {"disponible": False, "pagos": []})
+        self.assertTrue(data["print_auto_cut"])
 
     def test_mismatch_is_rejected_atomically(self):
         response = self.close(facturas_pagadas="200")
